@@ -22,6 +22,13 @@
  * icon. The page subscribes to `/dsh-system-notify/events` (Server-Sent
  * Events) and claims `?notify=granted` only when it can actually notify.
  *
+ * A write into a stream is not proof of delivery: a page that reloaded, went
+ * to sleep, or was closed leaves its socket writable while nothing reads it.
+ * Every frame therefore carries an id and the page acknowledges it on
+ * `/dsh-system-notify/ack`; when no page acknowledges within
+ * {@link ACK_TIMEOUT_MS} the Host falls back to the platform notifier instead
+ * of going silent, and a stream that ignores several frames is dropped.
+ *
  * Without a notifying page the plugin falls back to a platform command:
  *   macOS   `osascript` `display notification`
  *   Linux   `notify-send`
@@ -85,8 +92,16 @@ const EVENT_STREAM_PATH = '/dsh-system-notify/events'
 const STATUS_PATH = '/dsh-system-notify/status'
 /** Manual check route that raises one sample notification. */
 const TEST_PATH = '/dsh-system-notify/test'
+/** Route a page acknowledges one delivered frame on. */
+const ACK_PATH = '/dsh-system-notify/ack'
 /** Comment frames keep idle proxies from closing the stream. */
 const HEARTBEAT_MS = 20_000
+/** How long a page has to acknowledge a frame before the Host falls back. */
+const ACK_TIMEOUT_MS = 700
+/** Unacknowledged frames after which a stream is presumed dead and dropped. */
+const STALE_MISSES = 3
+/** Largest acknowledgement body accepted from a page. */
+const ACK_BODY_LIMIT = 1_024
 const BODY_LIMIT = 160
 const SUBTITLE_LIMIT = 60
 const EXEC_TIMEOUT_MS = 4_000
@@ -182,7 +197,13 @@ async function isForeground(config) {
   // better than a missing one.
   if (name === undefined) return false
   const current = name.toLowerCase()
-  return config.foregroundApps.some(app => current.includes(app.toLowerCase()))
+  // Exact names only: a substring test silently matched every app whose name
+  // happens to contain a configured word, and the notification then vanished
+  // while the user was looking at something else entirely.
+  return config.foregroundApps.some((app) => {
+    const wanted = app.toLowerCase()
+    return current === wanted || current.startsWith(`${wanted} `) || current.startsWith(`${wanted} -`)
+  })
 }
 
 /**
@@ -222,52 +243,180 @@ function platformNotify(ctx, config, payload) {
   }
 }
 
+/** Monotonic frame identity, unique within one plugin load. */
+let frameSeq = 0
+
 /**
- * Send one notification to every connected Harness page.
- *
- * The page shows it with the browser Notification API, so the operating system
- * attributes it to DeepSeek Harness and draws the application icon. A page that
- * cannot raise notifications (a browser without permission) is not counted, so
- * the caller falls back to the platform notifier instead of going silent.
- *
- * @param {Map<object, boolean>} clients - open event-stream responses and whether they can notify.
- * @param {{ title: string, subtitle: string, body: string, sound: boolean }} payload - content.
- * @returns true when at least one notifying page received it.
+ * Read the page identity claimed on the stream query, minting one for an older
+ * page that sends none.
+ * @param {object} req - the incoming request.
+ * @returns a stable identity for acknowledgements.
  */
-function broadcast(clients, payload) {
-  if (clients.size === 0) return false
-  const frame = `data: ${JSON.stringify(payload)}\n\n`
-  let delivered = false
-  for (const [res, canNotify] of [...clients]) {
-    if (res.writableEnded === true || res.destroyed === true) { clients.delete(res); continue }
-    try {
-      res.write(frame)
-      if (canNotify === true) delivered = true
-    } catch {
-      clients.delete(res)
-    }
+function clientId(req) {
+  try {
+    const sid = new URL(req.url ?? '/', 'http://localhost').searchParams.get('sid')
+    if (typeof sid === 'string' && /^[A-Za-z0-9_-]{4,64}$/u.test(sid)) return sid
+  } catch {
+    // Fall through to a minted identity.
   }
-  return delivered
+  return `anon-${Math.random().toString(36).slice(2, 10)}`
 }
 
 /**
- * Compose the wire payload and deliver it to a page when one is connected,
- * otherwise through the platform notifier.
+ * Forget one stream and close its response.
+ * @param {Map<string, object>} clients - open streams by page identity.
+ * @param {string} sid - the page to drop.
+ */
+function dropClient(clients, sid) {
+  const client = clients.get(sid)
+  if (client === undefined) return
+  clients.delete(sid)
+  try {
+    client.res.end()
+  } catch {
+    // The page is already gone.
+  }
+}
+
+/**
+ * Write one frame to every open stream, without waiting for anyone.
+ *
+ * A writable socket proves nothing: a page that reloaded, slept, or closed
+ * leaves its response writable while no reader exists. The frame carries an
+ * id, and {@link waitForAck} decides whether it actually reached a page.
+ *
+ * @param {Map<string, object>} clients - open streams by page identity.
+ * @param {object} payload - the wire payload, including its `id`.
+ * @returns the page identities the frame was written to.
+ */
+function broadcast(clients, payload) {
+  const frame = `data: ${JSON.stringify(payload)}\n\n`
+  const sent = []
+  for (const [sid, client] of [...clients]) {
+    const { res } = client
+    if (res.writableEnded === true || res.destroyed === true) {
+      clients.delete(sid)
+      continue
+    }
+    try {
+      res.write(frame)
+      sent.push(sid)
+    } catch {
+      clients.delete(sid)
+    }
+  }
+  return sent
+}
+
+/**
+ * Resolve once a page acknowledges one frame, or when the ack window expires.
+ *
+ * Pages that stay silent are counted as misses and dropped after
+ * {@link STALE_MISSES}, so a leaked connection cannot keep claiming delivery
+ * and suppressing the fallback.
+ *
+ * @param {Map<string, object>} clients - open streams by page identity.
+ * @param {Map<number, object>} acks - acknowledgement waiters by frame id.
+ * @param {number} frameId - the frame being awaited.
+ * @param {string[]} sent - page identities the frame was written to.
+ * @returns {Promise<boolean>} whether any page reported showing the notification.
+ */
+function waitForAck(clients, acks, frameId, sent) {
+  return new Promise((resolve) => {
+    /** Answers collected for this frame, by page identity. */
+    const answers = new Map()
+    let resolved = false
+    let swept = false
+    /**
+     * Count one miss for every recipient that never answered this frame, so a
+     * dead stream is eventually dropped instead of claiming delivery forever.
+     */
+    const sweep = () => {
+      if (swept) return
+      swept = true
+      for (const sid of sent) {
+        const client = clients.get(sid)
+        if (client === undefined || answers.has(sid)) continue
+        client.misses += 1
+        if (client.misses >= STALE_MISSES) dropClient(clients, sid)
+      }
+    }
+    /**
+     * Fulfil the delivery decision once.
+     * @param {boolean} shown - whether a page reported showing the notification.
+     */
+    const settle = (shown) => {
+      if (resolved) return
+      resolved = true
+      acks.delete(frameId)
+      resolve(shown)
+    }
+    /**
+     * Record one page's answer.
+     * @param {string} sid - the answering page identity.
+     * @param {boolean} shown - whether it raised the notification.
+     */
+    const answer = (sid, shown) => {
+      if (resolved) return
+      answers.set(sid, shown)
+      const client = clients.get(sid)
+      if (client !== undefined) {
+        client.canNotify = shown
+        client.misses = 0
+      }
+      if (shown) { settle(true); return }
+      // Every recipient answered "cannot notify": the fallback is needed now.
+      if (answers.size >= sent.length) {
+        sweep()
+        settle(false)
+      }
+    }
+    // The window runs to the end even after a page answers, so the silent
+    // streams beside it are still counted once.
+    const timer = setTimeout(() => {
+      sweep()
+      settle(false)
+    }, ACK_TIMEOUT_MS)
+    timer.unref?.()
+    acks.set(frameId, {
+      answer,
+      // Unloading the plugin must not turn a waited frame into a fallback.
+      cancel: () => {
+        if (resolved) return
+        swept = true
+        acks.delete(frameId)
+        resolved = true
+        resolve(true)
+      },
+    })
+  })
+}
+
+/**
+ * Compose the wire payload and deliver it: to an acknowledging page when one
+ * is connected, otherwise through the platform notifier.
  * @param {object} ctx - plugin context, for diagnostics only.
  * @param {object} config - effective settings.
- * @param {Map<object, boolean>} clients - open event-stream responses.
+ * @param {Map<string, object>} clients - open streams by page identity.
+ * @param {Map<number, object>} acks - acknowledgement waiters by frame id.
  * @param {{ title: string, subtitle?: string, body: string, sessionId?: string }} message - content.
  */
-async function deliver(ctx, config, clients, message) {
+async function deliver(ctx, config, clients, acks, message) {
   if (await isForeground(config)) return
   const payload = {
+    id: (frameSeq += 1),
     title: compact(message.title, SUBTITLE_LIMIT) || APP_TITLE,
     subtitle: compact(message.subtitle, SUBTITLE_LIMIT),
     body: compact(message.body, BODY_LIMIT) || ' ',
     sound: config.sound,
     sessionId: typeof message.sessionId === 'string' ? message.sessionId : undefined,
   }
-  if (!broadcast(clients, payload)) platformNotify(ctx, config, payload)
+  const sent = broadcast(clients, payload)
+  if (sent.length === 0) {
+    platformNotify(ctx, config, payload)
+    return
+  }
+  if (!await waitForAck(clients, acks, payload.id, sent)) platformNotify(ctx, config, payload)
 }
 
 /**
@@ -316,7 +465,7 @@ function trusted(ctx, req) {
  * @param {object} ctx - plugin context, for the advertised origin.
  * @param {object} req - the incoming request; `?notify=granted` marks a page that can raise notifications.
  * @param {object} res - the response owned until the page disconnects.
- * @param {Map<object, boolean>} clients - open event-stream responses and their capability.
+ * @param {Map<string, object>} clients - open event-stream responses by page identity.
  */
 function openEventStream(ctx, req, res, clients) {
   if (!trusted(ctx, req)) {
@@ -329,6 +478,7 @@ function openEventStream(ctx, req, res, clients) {
     res.end()
     return
   }
+  const sid = clientId(req)
   let canNotify = false
   try {
     canNotify = new URL(req.url ?? '/', 'http://localhost').searchParams.get('notify') === 'granted'
@@ -341,11 +491,72 @@ function openEventStream(ctx, req, res, clients) {
     connection: 'keep-alive',
   })
   res.write(': dsh-system-notify\n\n')
-  clients.set(res, canNotify)
-  const drop = () => { clients.delete(res) }
+  clients.set(sid, { res, canNotify, misses: 0 })
+  const drop = () => { clients.delete(sid) }
   req.on('close', drop)
   res.on('close', drop)
   res.on('error', drop)
+}
+
+/**
+ * Read one small JSON request body.
+ * @param {object} req - the request to drain.
+ * @param {number} limit - maximum accepted bytes.
+ * @returns the parsed body, or undefined when it is absent, oversized, or malformed.
+ */
+function readJson(req, limit) {
+  return new Promise((resolve) => {
+    let size = 0
+    let settled = false
+    const chunks = []
+    const finish = (value) => {
+      if (settled) return
+      settled = true
+      resolve(value)
+    }
+    req.on('data', (chunk) => {
+      size += chunk.length
+      if (size > limit) { finish(undefined); return }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      try {
+        finish(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+      } catch {
+        finish(undefined)
+      }
+    })
+    req.on('error', () => { finish(undefined) })
+  })
+}
+
+/**
+ * Accept one page's acknowledgement of a frame.
+ *
+ * The answer is the only proof that a notification reached a page, so it also
+ * clears that stream's miss counter and refreshes its capability claim.
+ *
+ * @param {object} ctx - plugin context, for the origin check only.
+ * @param {object} req - the acknowledgement request.
+ * @param {object} res - its response.
+ * @param {Map<string, object>} clients - open streams by page identity.
+ * @param {Map<number, object>} acks - acknowledgement waiters by frame id.
+ */
+async function handleAck(ctx, req, res, clients, acks) {
+  if (!trusted(ctx, req)) { sendJson(res, 403, { error: 'cross-origin request rejected' }); return }
+  if (req.method !== 'POST') {
+    res.writeHead(405, { allow: 'POST' })
+    res.end()
+    return
+  }
+  const body = await readJson(req, ACK_BODY_LIMIT)
+  const id = typeof body?.id === 'number' ? body.id : undefined
+  const sid = typeof body?.sid === 'string' ? body.sid : undefined
+  if (id === undefined || sid === undefined) { sendJson(res, 400, { error: 'id and sid are required' }); return }
+  const client = clients.get(sid)
+  if (client !== undefined) client.misses = 0
+  acks.get(id)?.answer(sid, body?.shown === true)
+  sendJson(res, 200, { ok: true })
 }
 
 /**
@@ -426,12 +637,13 @@ function closingAnswer(session, endSeq) {
  * period, so auto-answered requests stay silent.
  * @param {object} ctx - plugin context.
  * @param {object} config - effective settings.
- * @param {Map<object, boolean>} clients - open event-stream responses.
+ * @param {Map<string, object>} clients - open streams by page identity.
+ * @param {Map<number, object>} acks - acknowledgement waiters by frame id.
  * @param {Set<object>} timers - grace timers owned by this plugin instance.
  * @param {() => object | undefined} describe - builds the notification content.
  * @param {Promise<unknown>} pending - the delegated request answer.
  */
-function notifyIfStillPending(ctx, config, clients, timers, describe, pending) {
+function notifyIfStillPending(ctx, config, clients, acks, timers, describe, pending) {
   let settled = false
   void Promise.resolve(pending).then(() => { settled = true }, () => { settled = true })
   const timer = setTimeout(() => {
@@ -439,7 +651,9 @@ function notifyIfStillPending(ctx, config, clients, timers, describe, pending) {
     if (settled) return
     const message = describe()
     if (message === undefined) return
-    void deliver(ctx, config, clients, message)
+    void deliver(ctx, config, clients, acks, message).catch(() => {
+      // A failed notification must never disturb the turn that caused it.
+    })
   }, config.requestGraceMs)
   timers.add(timer)
   // Node keeps the process alive for a pending timer; this one is short and
@@ -454,8 +668,10 @@ function notifyIfStillPending(ctx, config, clients, timers, describe, pending) {
  */
 export function apply(ctx, rawConfig) {
   const config = resolveConfig(rawConfig)
-  /** Open event-stream responses and whether each page can raise notifications. */
+  /** Open event-stream responses by page identity, with their ack bookkeeping. */
   const clients = new Map()
+  /** Frame ids waiting for a page acknowledgement. */
+  const acks = new Map()
   /** Grace timers of unanswered requests, cleared when the plugin unloads. */
   const timers = new Set()
 
@@ -468,6 +684,16 @@ export function apply(ctx, rawConfig) {
       path: EVENT_STREAM_PATH,
       handler: (req, res) => { openEventStream(ctx, req, res, clients) },
     }))
+    // Delivery acknowledgement: the only proof that a frame reached a page.
+    scope.effect(() => scope.webServer.register({
+      kind: 'exact',
+      path: ACK_PATH,
+      handler: (req, res) => {
+        void handleAck(ctx, req, res, clients, acks).catch(() => {
+          // A page that vanished mid-acknowledgement costs only its fallback.
+        })
+      },
+    }))
     // Diagnostic: which delivery path a notification would take right now.
     scope.effect(() => scope.webServer.register({
       kind: 'exact',
@@ -476,7 +702,7 @@ export function apply(ctx, rawConfig) {
         if (!trusted(ctx, req)) { sendJson(res, 403, { error: 'cross-origin request rejected' }); return }
         sendJson(res, 200, {
           clients: clients.size,
-          notifying: [...clients.values()].filter(Boolean).length,
+          notifying: [...clients.values()].filter(client => client.canNotify).length,
           stream: EVENT_STREAM_PATH,
         })
       },
@@ -493,7 +719,7 @@ export function apply(ctx, rawConfig) {
           res.end()
           return
         }
-        void deliver(ctx, config, clients, {
+        void deliver(ctx, config, clients, acks, {
           title: '系统通知测试',
           subtitle: '通道正常',
           body: '任务完成与等待回答时会像这样提醒你。',
@@ -507,19 +733,22 @@ export function apply(ctx, rawConfig) {
   })
 
   const heartbeat = setInterval(() => {
-    for (const res of [...clients.keys()]) {
-      if (res.writableEnded === true || res.destroyed === true) { clients.delete(res); continue }
-      try { res.write(': ping\n\n') } catch { clients.delete(res) }
+    for (const [sid, client] of [...clients]) {
+      const { res } = client
+      if (res.writableEnded === true || res.destroyed === true) { clients.delete(sid); continue }
+      try { res.write(': ping\n\n') } catch { clients.delete(sid) }
     }
   }, HEARTBEAT_MS)
   heartbeat.unref?.()
 
   ctx.effect(() => () => {
     clearInterval(heartbeat)
+    for (const entry of [...acks.values()]) entry.cancel()
+    acks.clear()
     for (const timer of timers) clearTimeout(timer)
     timers.clear()
-    for (const res of clients.keys()) {
-      try { res.end() } catch { /* the page is already gone */ }
+    for (const client of clients.values()) {
+      try { client.res.end() } catch { /* the page is already gone */ }
     }
     clients.clear()
   })
@@ -549,18 +778,20 @@ export function apply(ctx, rawConfig) {
     if (!config.subagents && isSubagent(session)) return
     const label = sessionLabel(ctx, session)
     const answer = closingAnswer(session, event.seq)
-    void deliver(ctx, config, clients, {
+    void deliver(ctx, config, clients, acks, {
       title: label,
       subtitle,
       body: answer ?? fallback,
       sessionId: session.id,
+    }).catch(() => {
+      // A failed notification must never disturb the turn that caused it.
     })
   })
 
   ctx.on('user-questions/request', (request, next) => {
     const pending = next()
     if (!config.userQuestion) return pending
-    notifyIfStillPending(ctx, config, clients, timers, () => {
+    notifyIfStillPending(ctx, config, clients, acks, timers, () => {
       const question = Array.isArray(request?.questions) ? request.questions[0] : undefined
       if (question === undefined) return undefined
       const session = request.agent === undefined ? undefined : ctx.sessions.get(request.agent.id)
@@ -578,7 +809,7 @@ export function apply(ctx, rawConfig) {
   ctx.on('approval/request', (request, next) => {
     const pending = next()
     if (!config.approval) return pending
-    notifyIfStillPending(ctx, config, clients, timers, () => {
+    notifyIfStillPending(ctx, config, clients, acks, timers, () => {
       const session = request?.agent === undefined ? undefined : ctx.sessions.get(request.agent.id)
       const reason = compact(request?.displayReason?.zh ?? request?.displayReason?.en ?? request?.reason, BODY_LIMIT)
       const tool = typeof request?.toolName === 'string' ? request.toolName : ''

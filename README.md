@@ -47,6 +47,17 @@ Settings → Notifications. The page holds `/dsh-system-notify/events` open
 (Server-Sent Events) and connects with `?notify=granted` only when it can
 actually raise notifications.
 
+A successful write into that stream is **not** delivery: a page that reloaded,
+went to sleep, or was closed leaves a socket open and writable while nothing
+reads it. So every frame carries an id and the page answers on
+`/dsh-system-notify/ack` with whether it raised the notification. When no page
+answers within 700 ms — or a page answers that it cannot notify — the Host uses
+the platform notifier instead of staying silent, and a stream that ignores
+three frames is dropped. The page also treats a stream as dead when no byte
+arrives for 45 s (the Host pings every 20 s) and reconnects, which is what a
+laptop wake-up needs: the old socket stays open and would otherwise receive
+nothing forever.
+
 Without such a page — a headless Host, or a browser that denied permission —
 the plugin falls back to a platform command:
 
@@ -62,9 +73,12 @@ On the first notification macOS asks once whether DeepSeek Harness may notify;
 allow it in that banner or in Settings → Notifications → DeepSeek Harness.
 
 While DeepSeek Harness is the frontmost macOS application the notification is
-suppressed: watching the conversation already shows what happened. The
-frontmost name is read with `lsappinfo`, which needs no automation permission;
-an unreadable value fails open and the notification is delivered.
+suppressed: watching the conversation already shows what happened. The frontmost
+name is read with `lsappinfo`, which needs no automation permission; an
+unreadable value fails open and the notification is delivered. The name
+comparison is exact — a configured entry also matches a longer name that starts
+with it followed by a space or a dash — so an unrelated application whose name
+merely contains "Electron" can no longer silence a notification.
 
 Clicking a page notification focuses the window and opens the Session it came
 from.
@@ -97,6 +111,7 @@ the profile patch.
 | Route | Purpose |
 | --- | --- |
 | `GET /dsh-system-notify/events` | Server-Sent Events stream of notifications for the page. |
+| `POST /dsh-system-notify/ack` | `{ id, sid, shown }` — the page reports whether it raised that frame. |
 | `GET /dsh-system-notify/status` | `{ clients, notifying }` — which delivery path the next notification takes. |
 | `POST /dsh-system-notify/test` | Raise one sample notification through the normal path. |
 

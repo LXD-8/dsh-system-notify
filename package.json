@@ -1,6 +1,6 @@
 {
   "name": "dsh-system-notify",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "private": true,
   "type": "module",
   "description": "Shows a system notification when a turn finishes and when the agent needs your answer or approval.",
@@ -30,6 +30,9 @@
     }
   },
   "license": "MIT",
+  "engines": {
+    "dsh": ">=0.2.1"
+  },
   "dependencies": {
     "@deepseek-ai/schemastery": "^3.19.0"
   },
