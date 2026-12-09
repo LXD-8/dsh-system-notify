@@ -8,7 +8,9 @@
  *   1. an acknowledging page suppresses the platform fallback;
  *   2. a page that never acknowledges triggers it instead of swallowing the
  *      notification;
- *   3. a stream that keeps ignoring frames is dropped.
+ *   3. a stream that keeps ignoring frames is dropped;
+ *   4. a reconnecting page keeps its registration when the replaced stream
+ *      closes afterwards.
  *
  * Run with `node test/delivery.test.mjs`.
  */
@@ -41,10 +43,12 @@ const scope = {
   },
 }
 
+/** Host event listeners registered by the plugin. */
+const listeners = new Map()
 const ctx = {
   effect(fn) { fn() },
   inject(_names, callback) { callback(scope) },
-  on() {},
+  on(type, listener) { listeners.set(type, listener) },
   get() {},
   logger: { warn() {} },
   sessions: { get() {} },
@@ -156,10 +160,63 @@ const pruned = await fetch(`${origin}/dsh-system-notify/status`).then(response =
 assert.equal(pruned.clients, 0, 'the silent stream was dropped after repeated misses')
 ghost.close()
 
-// 4. No page at all still falls back.
+// 4. A reconnect reuses the page identity. The replaced stream's late close
+//    must not unregister its replacement; that page still owns delivery.
+const stale = await openStream('reused-page', false)
+const reconnected = await openStream('reused-page', true)
+stale.close()
+await new Promise(resolve => setTimeout(resolve, 200))
+const reused = await fetch(`${origin}/dsh-system-notify/status`).then(response => response.json())
+assert.equal(reused.clients, 1, 'the reconnected page is still registered')
+await notify()
+await new Promise(resolve => setTimeout(resolve, 300))
+assert.equal(reconnected.frames.length, 1, 'the reconnected page receives the next frame')
+assert.equal((await fallbacks()).length, 3, 'the reconnected page suppresses the fallback')
+reconnected.close()
+await new Promise(resolve => setTimeout(resolve, 100))
+
+// 5. No page at all still falls back.
 await notify()
 await new Promise(resolve => setTimeout(resolve, 300))
 assert.equal((await fallbacks()).length, 4, 'a page-less Host uses the platform notifier')
+
+// 6. A `completed` turn that entered no step previews the fallback, never the
+//    previous turn's answer that sits just before its own `turn/start`.
+const turnOne = {
+  type: 'assistant/message',
+  data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'PREVIOUS TURN ANSWER' }] } },
+}
+const log = [
+  { type: 'system/message' },
+  turnOne,
+  { type: 'step/end' },
+  { type: 'turn/end' },
+  { type: 'turn/start' },
+  { type: 'turn/end' },
+]
+const session = {
+  id: 'accounted-session',
+  header: { id: 'accounted-session', cwd: '/tmp/notify-work' },
+  eventAt(seq) { return log[seq] },
+}
+const onSessionEvent = listeners.get('session/event')
+const ended = (seq) => ({ type: 'turn/end', seq, data: { turn: 2, reason: { kind: 'completed' } } })
+onSessionEvent(session, ended(5))
+await new Promise(resolve => setTimeout(resolve, 400))
+let recorded = (await fallbacks()).at(-1)
+assert.ok(!recorded.includes('PREVIOUS TURN ANSWER'), 'an empty turn does not preview the previous answer')
+assert.ok(recorded.includes('这一轮已结束'), 'an empty turn uses the fallback body')
+
+// 7. A normal turn still previews its own closing answer.
+log.push(
+  { type: 'assistant/message', data: { turn: 2, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: 'THIS TURN ANSWER' }] } } },
+  { type: 'step/end' },
+  { type: 'turn/end' },
+)
+onSessionEvent(session, ended(8))
+await new Promise(resolve => setTimeout(resolve, 400))
+recorded = (await fallbacks()).at(-1)
+assert.ok(recorded.includes('THIS TURN ANSWER'), 'the closing answer becomes the body')
 
 console.log('delivery reliability: ok')
 server.close()

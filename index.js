@@ -491,11 +491,20 @@ function openEventStream(ctx, req, res, clients) {
     connection: 'keep-alive',
   })
   res.write(': dsh-system-notify\n\n')
-  clients.set(sid, { res, canNotify, misses: 0 })
-  const drop = () => { clients.delete(sid) }
+  const previous = clients.get(sid)
+  const client = { res, canNotify, misses: 0 }
+  clients.set(sid, client)
+  // A reconnect reuses the page identity. Only this exact response may remove
+  // it, or the stale stream's close would unregister its replacement.
+  const drop = () => { if (clients.get(sid) === client) clients.delete(sid) }
   req.on('close', drop)
   res.on('close', drop)
   res.on('error', drop)
+  // Replace rather than orphan: the previous response for this page is ended
+  // here, so it can no longer be written to or leak its socket.
+  if (previous !== undefined) {
+    try { previous.res.end() } catch { /* the page is already gone */ }
+  }
 }
 
 /**
@@ -611,9 +620,15 @@ function sessionLabel(ctx, session) {
  */
 function closingAnswer(session, endSeq) {
   try {
-    for (let seq = endSeq - 1; seq > 0 && seq > endSeq - TAIL_SCAN; seq -= 1) {
+    for (let seq = endSeq - 1; seq >= 0 && seq >= endSeq - TAIL_SCAN; seq -= 1) {
       const previous = session.eventAt(seq)
       if (previous === undefined) continue
+      if (previous.type === 'turn/start' || previous.type === 'turn/end') {
+        // A turn can end `completed` without entering a step (`turn/start`
+        // then `turn/end`). Reading past that boundary would preview the
+        // previous turn's answer as this turn's result.
+        return undefined
+      }
       if (previous.type === 'assistant/message') {
         const content = previous.data?.message?.content
         if (!Array.isArray(content)) return undefined
