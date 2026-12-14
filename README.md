@@ -112,11 +112,17 @@ the profile patch.
 | --- | --- |
 | `GET /dsh-system-notify/events` | Server-Sent Events stream of notifications for the page. |
 | `POST /dsh-system-notify/ack` | `{ id, sid, shown }` — the page reports whether it raised that frame. |
-| `GET /dsh-system-notify/status` | `{ clients, notifying }` — which delivery path the next notification takes. |
+| `GET /dsh-system-notify/status` | `{ clients, notifying, stream }` — which delivery path the next notification takes. |
 | `POST /dsh-system-notify/test` | Raise one sample notification through the normal path. |
 
-```bash
-curl -X POST http://127.0.0.1:65263/dsh-system-notify/test
+These routes are the connected page's transport, not a public API: they register
+without an `auth` rule, so they take the WebServer default `auth: 'required'`.
+Only the app's own page carries the Host session credential and passes; a plain
+`curl` is answered `401 unauthorized` before the handler runs. To exercise the
+manual check, issue it from the page (DevTools console, same origin):
+
+```js
+await fetch('/dsh-system-notify/test', { method: 'POST' })
 ```
 
 ## License
